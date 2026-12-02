@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Problem (owner's report, 2026-12-02)
 
@@ -42,11 +42,13 @@ This is the designed behaviour ("Acknowledging the rejection may park at another
 
 ## Acceptance
 
-- [ ] Reproduction of the reported thread (driver level, scripted model): a turn parks at an Approval; a Follow-up is sent; the scripted model's next call receives the not-approved answer and the Follow-up as its last messages, and no model call happens between the Follow-up and that one. A second Approval proposed in answer to the Follow-up parks and is shown (not rejected).
-- [ ] A batch of a read plus a Write action, dropped by a Follow-up: the read never runs (its tool function is not called) and is answered "not run"; the Write action is answered "not approved".
-- [ ] Web: a Follow-up at an Approval publishes `approval_decided` (reject), a `step_finished` per dropped call with the new text, `turn_started`, then the Follow-up's answer; no answer from the earlier turn.
-- [ ] The thread never holds an unanswered tool call, also when a Stop or Ctrl-C lands during the Follow-up's turn.
-- [ ] Existing tests that encoded the old rule are updated: `tests/test_conversation_stream.py::test_a_follow_up_yields_the_abandonment_then_a_marker_then_its_own_turn`, `tests/test_approval_semantics.py` (moved-on text, scripted acknowledgement), `tests/web/test_web_approval.py` (`MOVED_ON_REJECTION`, `test_a_follow_up_while_an_approval_waits_rejects_it_and_is_answered_as_the_next_turn`, `test_stop_while_a_follow_up_abandons_the_approval_lands_where_a_reload_shows_it`), and the CLI session tests above.
-- [ ] `uv run pytest -m "not live and not browser"` passes; the browser journeys pass if any covers a Follow-up at an Approval.
+- [x] Reproduction of the reported thread (driver level, scripted model): a turn parks at an Approval; a Follow-up is sent; the scripted model's next call receives the not-approved answer and the Follow-up as its last messages, and no model call happens between the Follow-up and that one. A second Approval proposed in answer to the Follow-up parks and is shown (not rejected).
+- [x] A batch of a read plus a Write action, dropped by a Follow-up: the read never runs (its tool function is not called) and is answered "not run"; the Write action is answered "not approved".
+- [x] Web: a Follow-up at an Approval publishes `approval_decided` (reject), a `step_finished` per dropped call with the new text, `turn_started`, then the Follow-up's answer; no answer from the earlier turn.
+- [x] The thread never holds an unanswered tool call, also when a Stop or Ctrl-C lands during the Follow-up's turn.
+- [x] Existing tests that encoded the old rule are updated: `tests/test_conversation_stream.py::test_a_follow_up_yields_the_abandonment_then_a_marker_then_its_own_turn`, `tests/test_approval_semantics.py` (moved-on text, scripted acknowledgement), `tests/web/test_web_approval.py` (`MOVED_ON_REJECTION`, `test_a_follow_up_while_an_approval_waits_rejects_it_and_is_answered_as_the_next_turn`, `test_stop_while_a_follow_up_abandons_the_approval_lands_where_a_reload_shows_it`), and the CLI session tests above.
+- [x] `uv run pytest -m "not live and not browser"` passes; the browser journeys pass if any covers a Follow-up at an Approval.
 
 ## Comments
+
+- 2026-12-02: Done on `fix/follow-up-at-approval` (f0a8aaa, review fixes 16308f6). `_drop_pending_approval` (`src/agent/conversation.py`) answers the parked batch as human_review (not approved / not run) and the Follow-up's turn follows; `reject_writes` and `MOVED_ON_REJECTION` are gone, the marker is `APPROVAL_DROPPED`, and ADR-010 has a 2026-12-02 amendment. Tests: `tests/test_approval_semantics.py` (reproduction; reads beside dropped unrun), `tests/test_conversation_stream.py` (stream order; no next step after the drop), `tests/web/test_web_approval.py` (event order; Stop in the Follow-up's turn), `tests/test_cli_ctrl_c.py` (Ctrl-C in the Follow-up's turn). `uv run pytest -m "not live and not browser"`: 849 passed; browser journeys: 4 passed. Known gap, not new: a Stop while the Follow-up's turn still waits on its login refresh (before the drop) leaves the Approval pending in the checkpoint although the tab saw `approval_decided`.
