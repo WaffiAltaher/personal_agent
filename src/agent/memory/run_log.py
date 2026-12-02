@@ -122,10 +122,13 @@ def _detect_outcome(messages: list[BaseMessage], *, error: str | None) -> str:
         return "error"
     if messages and _is_step_limit_answer(messages[-1]):
         return "step limit"
+    # Keep in sync with agent.conversation.NOT_APPROVED_FOR_FOLLOW_UP: a Follow-up at an Approval
+    # rejects it too.
+    not_approved_for_follow_up = "not approved: the owner answered with the message that follows instead."
     for msg in messages:
         if isinstance(msg, ToolMessage) and msg.status == "error":
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if "rejected by the user" in content.lower():
+            if "rejected by the user" in content.lower() or content.lower().startswith(not_approved_for_follow_up):
                 return "rejected"
     return "completed"
 

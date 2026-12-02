@@ -132,7 +132,7 @@ async def test_reject_at_the_approval_prompt_runs_nothing(cli_run):
 async def test_a_follow_up_at_the_approval_prompt_rejects_and_is_answered(cli_run, capsys):
     seen, start = cli_run
     await start(
-        [mail("ann", "c1"), "Not mailed.", "Monday is free."],
+        [mail("ann", "c1"), "Monday is free."],
         "--fixtures",
         lines=["Mail Ann.", "Actually, is Monday free?"],
     )
@@ -163,7 +163,7 @@ async def test_the_approval_prompt_says_a_follow_up_question_rejects(cli_run, ca
 @pytest.mark.asyncio
 async def test_a_moved_on_approval_is_logged_as_rejected(cli_run):
     seen, start = cli_run
-    await start([mail("ann", "c1"), "Not mailed.", "Monday is free."], "Mail Ann.", lines=["Is Monday free?"])
+    await start([mail("ann", "c1"), "Monday is free."], "Mail Ann.", lines=["Is Monday free?"])
 
     [run] = seen["logged"]
     assert run.outcome == "rejected"
@@ -220,7 +220,7 @@ async def test_debug_does_not_repeat_a_failed_turn(cli_run, capsys):
 @pytest.mark.asyncio
 async def test_debug_shows_a_moved_on_approval_turn_in_full(cli_run, capsys):
     seen, start = cli_run
-    await start(["Hello.", mail("ann", "c1"), "Not mailed.", "Monday is free."], "--fixtures", "--debug", "Say hi.",
+    await start(["Hello.", mail("ann", "c1"), "Monday is free."], "--fixtures", "--debug", "Say hi.",
                 lines=["Mail Ann.", "Actually, is Monday free?"])
 
     first, second = capsys.readouterr().out.split("DEBUG: MESSAGE TRAJECTORY")[1:]

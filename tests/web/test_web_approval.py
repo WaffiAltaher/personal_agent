@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 from web.test_web_turns import TOOLS, Wait, ai, names, serve  # noqa: F401
 
-from agent.conversation import INTERRUPTED_BY_OWNER, MOVED_ON_REJECTION
+from agent.conversation import INTERRUPTED_BY_OWNER, NOT_APPROVED_FOR_FOLLOW_UP, NOT_RUN_FOR_FOLLOW_UP
 from agent.tools.classification import read_tool
 from agent.web.logins import Integration, Logins
 from agent.web.turns import apply_event
@@ -132,11 +132,10 @@ async def test_a_decision_is_refused_while_a_turn_runs_and_on_a_thread_with_no_a
     assert (await decide(web, "nope", "any", "approve")).status_code == 404
 
 
-async def test_a_follow_up_while_an_approval_waits_rejects_it_and_is_answered_as_the_next_turn(serve):
+async def test_a_follow_up_while_an_approval_waits_drops_it_and_is_answered_as_the_next_turn(serve):
     web = await serve({"Mail Ann": [
-        ai("", ("w1", "send_mail", {"to": "ann"})),
-        ai("Not sent."),             # acknowledges the rejection
-        ai("Your notes are empty."),  # answers the Follow-up
+        ai("", ("r1", "read_notes", {"topic": "ann"}), ("w1", "send_mail", {"to": "ann"})),
+        ai("Your notes are empty."),  # answers the Follow-up: the earlier turn takes no step
     ]})
     thread_id, pending = await parked(web, "Mail Ann")
 
@@ -145,17 +144,20 @@ async def test_a_follow_up_while_an_approval_waits_rejects_it_and_is_answered_as
         assert (await web.ask(thread_id, "Read my notes instead")).status_code == 202
         events = await stream.until("turn_ended")
 
-    assert names(events) == ["approval_decided", "step_finished", "answer", "turn_started", "answer", "turn_ended"]
+    assert names(events) == ["approval_decided", "step_finished", "step_finished", "turn_started", "answer",
+                             "turn_ended"]
     assert events[0][1] == {"interrupt_id": pending["interrupt_id"], "decision": "reject"}
-    step = events[1][1]["step"]
-    assert (step["id"], step["error"]) == ("w1", True) and MOVED_ON_REJECTION in step["result"]
-    # A tab that applied the events shows what a reload shows: the Write step resolved as rejected.
+    steps = [(data["step"]["id"], data["step"]["error"], data["step"]["result"]) for data in
+             (events[1][1], events[2][1])]
+    assert steps == [("r1", True, NOT_RUN_FOR_FOLLOW_UP), ("w1", True, NOT_APPROVED_FOR_FOLLOW_UP)]
+    assert events[4][1] == {"text": "Your notes are empty."}
+    # A tab that applied the events shows what a reload shows: both dropped steps resolved.
     live = state["transcript"]
     for name, data in events:
         apply_event(live, name, data)
     reloaded = (await web.client.get(f"/api/conversations/{thread_id}")).json()
     assert live == reloaded
-    assert [t["answer"] for t in reloaded["turns"]] == ["Not sent.", "Your notes are empty."]
+    assert [t["answer"] for t in reloaded["turns"]] == [None, "Your notes are empty."]
 
 
 def slow_read(gate: asyncio.Event):
@@ -193,18 +195,17 @@ async def test_stop_cancels_a_running_turn_and_closes_its_open_tool_calls(serve)
         assert ("answer", {"text": "After the stop."}) in await stream.until("turn_ended")
 
 
-async def test_stop_while_a_follow_up_abandons_the_approval_lands_where_a_reload_shows_it(serve):
-    gate = asyncio.Event()
+async def test_stop_during_a_follow_ups_turn_after_a_dropped_approval_leaves_every_call_answered(serve):
     web = await serve({"Mail Ann": [
         ai("", ("w1", "send_mail", {"to": "ann"})),
-        Wait(gate, ai("Not sent.")),  # the acknowledgement the Stop cancels
-    ]})
+        ai("", ("s1", "slow_read", {"topic": "tax"})),  # the Follow-up's step the Stop cancels
+    ]}, tools=[slow_read(asyncio.Event()), *TOOLS])
     thread_id, _ = await parked(web, "Mail Ann")
 
     async with web.events(thread_id) as stream:
         _, state = await stream.next()
         assert (await web.ask(thread_id, "Read my notes instead")).status_code == 202
-        events = await stream.until("step_finished")  # the earlier turn's Write step, rejected
+        events = await stream.until("step_started")  # the Follow-up's slow read
         assert (await stop(web, thread_id)).status_code == 202
         events += await stream.until("turn_ended")
 
@@ -214,8 +215,13 @@ async def test_stop_while_a_follow_up_abandons_the_approval_lands_where_a_reload
         apply_event(live, name, data)
     reloaded = (await web.client.get(f"/api/conversations/{thread_id}")).json()
     assert live == reloaded
-    # The Follow-up never reached the thread: the stop belongs to the turn it was ending.
-    assert [(t["question"], t.get("stopped")) for t in reloaded["turns"]] == [("Mail Ann", "Interrupted.")]
+    assert [(t["question"], t.get("stopped")) for t in reloaded["turns"]] == [
+        ("Mail Ann", None), ("Read my notes instead", "Interrupted.")]
+    thread = await messages(web, thread_id)
+    results = {m.tool_call_id: m.content for m in thread if isinstance(m, ToolMessage)}
+    assert results == {"w1": NOT_APPROVED_FOR_FOLLOW_UP, "s1": INTERRUPTED_BY_OWNER}
+    calls = {c["id"] for m in thread if isinstance(m, AIMessage) for c in m.tool_calls}
+    assert calls == set(results)
 
 
 async def test_stop_before_a_follow_ups_question_is_saved_shows_what_a_reload_shows(serve):

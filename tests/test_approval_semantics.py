@@ -6,7 +6,12 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from agent.conversation import ConversationDriverError, run_conversation
+from agent.conversation import (
+    NOT_APPROVED_FOR_FOLLOW_UP,
+    NOT_RUN_FOR_FOLLOW_UP,
+    ConversationDriverError,
+    run_conversation,
+)
 from agent.graph import build_graph
 from agent.tools.classification import read_tool, write_action
 
@@ -73,83 +78,89 @@ async def test_every_rejection_tool_message_has_error_status(scripted_model):
     assert rejections[0].status == "error"
 
 
+def unanswered_calls(messages):
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    return [tc for m in messages if isinstance(m, AIMessage) for tc in m.tool_calls or [] if tc["id"] not in answered]
+
+
 @pytest.mark.asyncio
-async def test_new_message_on_pending_approval_rejects_writes_then_answers(scripted_model):
+async def test_a_follow_up_at_an_approval_is_what_the_agent_answers_next(scripted_model):
+    """The reported thread: a Follow-up at an Approval ends the earlier turn without another
+    step; the model's next call sees the not-approved answer and then the Follow-up."""
     @write_action
     @tool("send_mail")
     async def send_mail() -> str:
         """Sends mail."""
         return "sent"
 
+    shown = []
+
+    def answer_the_follow_up(messages):
+        shown.append(messages)
+        return AIMessage(content="", tool_calls=[{"id": "w2", "name": "send_mail", "args": {}}])
+
     tools = [send_mail]
     graph = build_graph(
         checkpointer=InMemorySaver(),
         tools=tools,
         model=scripted_model(
-            [
-                AIMessage(content="", tool_calls=[{"id": "w1", "name": "send_mail", "args": {}}]),
-                AIMessage(content="I will not send that."),
-                AIMessage(content="The weather is fine."),
-            ]
+            [AIMessage(content="", tool_calls=[{"id": "w1", "name": "send_mail", "args": {}}]), answer_the_follow_up]
         ),
     )
-    config = {"configurable": {"thread_id": "t-new-msg"}}
+    config = {"configurable": {"thread_id": "t-follow-up"}}
     await run_conversation(graph, config, tools=tools, user_message="send mail")
-    result = await run_conversation(graph, config, tools=tools, user_message="What's the weather?")
+    follow_up = "Show me the tool description first, then I will approve it."
+    await run_conversation(graph, config, tools=tools, user_message=follow_up)
 
-    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
-    assert len(tool_messages) == 1
-    assert tool_messages[0].status == "error"
-    assert "moved on without approving" in tool_messages[0].content.lower()
-    assert result["messages"][-1].content == "The weather is fine."
-    pending = [
-        tc
-        for msg in result["messages"]
-        if isinstance(msg, AIMessage)
-        for tc in msg.tool_calls or []
-        if not any(isinstance(m, ToolMessage) and m.tool_call_id == tc["id"] for m in result["messages"])
-    ]
-    assert pending == []
+    # The model was called once since the Follow-up: no step between it and the answer to it.
+    (seen,) = shown
+    not_approved, question = seen[-2:]
+    assert isinstance(not_approved, ToolMessage) and not_approved.tool_call_id == "w1"
+    assert not_approved.status == "error"
+    assert not_approved.content == NOT_APPROVED_FOR_FOLLOW_UP
+    assert isinstance(question, HumanMessage) and question.content == follow_up
+    # The Approval proposed in answer to the Follow-up parks and is shown, not rejected.
+    state = await graph.aget_state(config)
+    (interrupt,) = state.interrupts
+    assert interrupt.value["tool_call_ids"] == ["w2"]
+    assert [tc["id"] for tc in unanswered_calls(state.values["messages"])] == ["w2"]
 
 
 @pytest.mark.asyncio
-async def test_new_message_rejects_every_pending_write_before_the_new_turn(scripted_model):
+async def test_a_follow_up_drops_the_reads_proposed_beside_the_approval_unrun(scripted_model):
+    runs = []
+
+    @read_tool
+    @tool("read_notes")
+    async def read_notes() -> str:
+        """Reads notes."""
+        runs.append("read_notes")
+        return "notes"
+
     @write_action
     @tool("send_mail")
     async def send_mail() -> str:
         """Sends mail."""
+        runs.append("send_mail")
         return "sent"
 
-    tools = [send_mail]
+    calls = [{"id": "r1", "name": "read_notes", "args": {}}, {"id": "w1", "name": "send_mail", "args": {}}]
+    tools = [read_notes, send_mail]
     graph = build_graph(
         checkpointer=InMemorySaver(),
         tools=tools,
-        model=scripted_model(
-            [
-                AIMessage(content="", tool_calls=[{"id": "w1", "name": "send_mail", "args": {}}]),
-                AIMessage(content="", tool_calls=[{"id": "w2", "name": "send_mail", "args": {}}]),
-                AIMessage(content="The weather is fine."),
-                AIMessage(content="The weather is fine."),
-            ]
-        ),
+        model=scripted_model([AIMessage(content="", tool_calls=calls), AIMessage(content="The weather is fine.")]),
     )
-    config = {"configurable": {"thread_id": "t-multi-reject"}}
-    await run_conversation(graph, config, tools=tools, user_message="send mail")
+    config = {"configurable": {"thread_id": "t-mixed-follow-up"}}
+    await run_conversation(graph, config, tools=tools, user_message="go")
     result = await run_conversation(graph, config, tools=tools, user_message="What's the weather?")
 
-    rejections = [
-        m for m in result["messages"] if isinstance(m, ToolMessage) and m.status == "error"
-    ]
-    assert len(rejections) == 2
+    by_id = {m.tool_call_id: m for m in result["messages"] if isinstance(m, ToolMessage)}
+    assert (by_id["r1"].content, by_id["r1"].status) == (NOT_RUN_FOR_FOLLOW_UP, "error")
+    assert (by_id["w1"].content, by_id["w1"].status) == (NOT_APPROVED_FOR_FOLLOW_UP, "error")
+    assert runs == []
     assert result["messages"][-1].content == "The weather is fine."
-    pending = [
-        tc
-        for msg in result["messages"]
-        if isinstance(msg, AIMessage)
-        for tc in msg.tool_calls or []
-        if not any(isinstance(m, ToolMessage) and m.tool_call_id == tc["id"] for m in result["messages"])
-    ]
-    assert pending == []
+    assert unanswered_calls(result["messages"]) == []
 
 
 @pytest.mark.asyncio

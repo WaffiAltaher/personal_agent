@@ -474,13 +474,8 @@ def human_review_node(
     if decision == "approve":
         return Command(goto="tools", update={"messages": check_failures}) if check_failures else Command(goto="tools")
 
-    if isinstance(decision, dict) and decision.get("kind") == "reject_writes":
-        reason = decision.get("reason") or OWNER_REJECTED
-    else:
-        reason = OWNER_REJECTED
-
     rejection_messages = [
-        build_rejection_message(tc, reason=reason)
+        build_rejection_message(tc, reason=OWNER_REJECTED)
         for tc in calls_needing_approval
     ]
     return Command(goto="tools", update={"messages": check_failures + rejection_messages})
