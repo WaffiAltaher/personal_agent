@@ -396,7 +396,8 @@ async def main():
                         if "__interrupt__" in turn:
                             if decision.kind == "end":
                                 break  # Ctrl-D at the Approval prompt ends the session
-                            # A Follow-up rejects the pending Write actions; the loop answers it as the next turn.
+                            # A Follow-up drops the pending Approval (its calls not approved, the reads beside them
+                            # not run); the loop answers it as the next turn.
                             pending_questions.append(decision.follow_up)
                             moved_on = True
                             continue

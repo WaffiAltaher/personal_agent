@@ -10,6 +10,14 @@ from agent.memory.episodic import RunRecord
 from agent.chat_model import is_claude_code_model
 from agent.pricing import cost_by_model_usd, cost_usd
 
+# A Follow-up sent while an Approval waits: the answer to each call the Approval covers, which never
+# runs (agent.conversation writes it). Here because the run log counts it as a rejection, and
+# agent.conversation imports agent.graph, which imports this module.
+NOT_APPROVED_FOR_FOLLOW_UP = (
+    "Not approved: the owner answered with the message that follows instead. Respond to that message. "
+    "Propose this action again only if that message asks for it."
+)
+
 
 def _final_output(messages: list[BaseMessage]) -> str:
     for msg in reversed(messages):
@@ -122,13 +130,11 @@ def _detect_outcome(messages: list[BaseMessage], *, error: str | None) -> str:
         return "error"
     if messages and _is_step_limit_answer(messages[-1]):
         return "step limit"
-    # Keep in sync with agent.conversation.NOT_APPROVED_FOR_FOLLOW_UP: a Follow-up at an Approval
-    # rejects it too.
-    not_approved_for_follow_up = "not approved: the owner answered with the message that follows instead."
+    # A Follow-up at an Approval rejects it too.
     for msg in messages:
         if isinstance(msg, ToolMessage) and msg.status == "error":
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if "rejected by the user" in content.lower() or content.lower().startswith(not_approved_for_follow_up):
+            if "rejected by the user" in content.lower() or content == NOT_APPROVED_FOR_FOLLOW_UP:
                 return "rejected"
     return "completed"
 

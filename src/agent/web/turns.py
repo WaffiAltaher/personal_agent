@@ -42,7 +42,7 @@ from typing import Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from agent.conversation import APPROVAL_ABANDONED, close_interrupted_turn, stream_conversation
+from agent.conversation import APPROVAL_DROPPED, close_interrupted_turn, stream_conversation
 from agent.graph import build_graph
 from agent.tracing import get_callback_handler
 from agent.turn_rules import (
@@ -276,7 +276,7 @@ class Turns:
             with trace_attributes("web-run"):
                 async for chunk in stream_conversation(graph, self._config(thread), tools=tools,
                                                        user_message=question, resume_decision=resume_decision):
-                    if APPROVAL_ABANDONED in chunk:
+                    if APPROVAL_DROPPED in chunk:
                         thread.publish("turn_started", {"question": question})
                         continue
                     if "__interrupt__" in chunk:

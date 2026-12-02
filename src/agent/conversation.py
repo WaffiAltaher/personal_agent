@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import date
 
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -10,12 +10,10 @@ from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
 from agent.graph import answered_tool_call_ids, latest_ai_tool_batch, new_runtime_clock_iso
+from agent.memory.run_log import NOT_APPROVED_FOR_FOLLOW_UP
 
-# A Follow-up sent while an Approval waits: the answers to the parked batch's calls, which never run.
-NOT_APPROVED_FOR_FOLLOW_UP = (
-    "Not approved: the owner answered with the message that follows instead. Respond to that message. "
-    "Propose this action again only if that message asks for it."
-)
+# A Follow-up sent while an Approval waits: the answers to the parked batch's calls, which never run
+# (NOT_APPROVED_FOR_FOLLOW_UP for the calls the Approval covers, this one for the reads beside them).
 NOT_RUN_FOR_FOLLOW_UP = "Not run: the owner sent the message that follows before this ran. Respond to that message."
 
 INTERRUPTED_BY_OWNER = (
@@ -24,8 +22,13 @@ INTERRUPTED_BY_OWNER = (
 )
 
 # stream_conversation's marker between dropping a pending Approval and the new turn.
-APPROVAL_ABANDONED = "__approval_abandoned__"
+APPROVAL_DROPPED = "__approval_dropped__"
 _TURN_INPUT = "__turn_input__"
+
+# Answers to open tool calls are written as this node: it routes by Command, so the update leaves no
+# next step pending, and at an Approval (the node that parked) it answers the interrupt, so nothing
+# of the earlier turn is left to run.
+_HUMAN_REVIEW = "human_review"
 
 
 class ConversationDriverError(ValueError):
@@ -37,51 +40,46 @@ async def has_pending_approval(graph, config) -> bool:
     return bool(state.interrupts)
 
 
+async def _answer_open_calls(graph, config, state, content_for: Callable[[dict], str]) -> list[ToolMessage]:
+    """Answer every unanswered call of the latest tool batch in ``state`` with ``content_for(call)``
+    (``status="error"``), written as human_review. Returns the answers (nothing is written if none)."""
+    messages = state.values.get("messages", [])
+    last_ai = latest_ai_tool_batch(messages)
+    answered = answered_tool_call_ids(messages)
+    answers = [
+        ToolMessage(content=content_for(tc), tool_call_id=tc["id"], name=tc["name"], status="error")
+        for tc in (last_ai.tool_calls if last_ai is not None else [])
+        if tc["id"] not in answered
+    ]
+    if answers:
+        await graph.aupdate_state(config, {"messages": answers}, as_node=_HUMAN_REVIEW)
+    return answers
+
+
 async def _drop_pending_approval(graph, config) -> dict:
     """End a turn parked at an Approval without another step: every unanswered call on its tool
     batch is answered (not approved, or not run), and nothing in the batch runs. Returns the
     update written, as a node update ``{"human_review": {"messages": [...]}}``."""
     state = await graph.aget_state(config)
     covered = {i for interrupt in state.interrupts for i in interrupt.value.get("tool_call_ids", [])}
-    messages = state.values.get("messages", [])
-    last_ai = latest_ai_tool_batch(messages)
-    answered = answered_tool_call_ids(messages)
-    dropped = [
-        ToolMessage(
-            content=NOT_APPROVED_FOR_FOLLOW_UP if tc["id"] in covered else NOT_RUN_FOR_FOLLOW_UP,
-            tool_call_id=tc["id"], name=tc["name"], status="error",
-        )
-        for tc in (last_ai.tool_calls if last_ai is not None else [])
-        if tc["id"] not in answered
-    ]
-    # As human_review, the node that parked: the update answers its interrupt, so nothing of the
-    # earlier turn is left to run.
-    await graph.aupdate_state(config, {"messages": dropped}, as_node="human_review")
-    return {"human_review": {"messages": dropped}}
+    # The calls the Approval covers are still unanswered, so there is always an answer to write.
+    dropped = await _answer_open_calls(
+        graph, config, state,
+        lambda tc: NOT_APPROVED_FOR_FOLLOW_UP if tc["id"] in covered else NOT_RUN_FOR_FOLLOW_UP,
+    )
+    return {_HUMAN_REVIEW: {"messages": dropped}}
 
 
 async def close_interrupted_turn(graph, config) -> None:
     """After a turn was cancelled mid-graph, answer each open tool call "interrupted by the owner"
     so the thread never holds an unanswered tool call. A pending Approval is left as it is:
-    the next user message abandons it (run_conversation). Safe to run again: calls already
-    answered are left alone, so it also runs before each new user message, in case an earlier
-    run of it was itself interrupted before its write."""
+    the next user message drops it (run_conversation and stream_conversation). Safe to run again:
+    calls already answered are left alone, so it also runs before each new user message, in case
+    an earlier run of it was itself interrupted before its write."""
     state = await graph.aget_state(config)
     if state.interrupts:
         return
-    messages = state.values.get("messages", [])
-    last_ai = latest_ai_tool_batch(messages)
-    if last_ai is None:
-        return
-    answered = answered_tool_call_ids(messages)
-    closing = [
-        ToolMessage(content=INTERRUPTED_BY_OWNER, tool_call_id=tc["id"], name=tc["name"], status="error")
-        for tc in last_ai.tool_calls
-        if tc["id"] not in answered
-    ]
-    if closing:
-        # As human_review: it routes by Command, so the update leaves no next step pending.
-        await graph.aupdate_state(config, {"messages": closing}, as_node="human_review")
+    await _answer_open_calls(graph, config, state, lambda tc: INTERRUPTED_BY_OWNER)
 
 
 async def _turn_steps(
@@ -156,16 +154,16 @@ async def stream_conversation(
 
     A user message sent while an Approval waits first drops it: the answers to the parked calls come
     first, as ``{"human_review": {"messages": [...]}}`` (they belong to the earlier turn), then
-    ``{APPROVAL_ABANDONED: True}``, then the new turn's updates."""
-    abandoned = False
+    ``{APPROVAL_DROPPED: True}``, then the new turn's updates."""
+    dropped = False
     async for step in _turn_steps(graph, config, user_message=user_message, resume_decision=resume_decision,
                                   today=today):
         if _TURN_INPUT in step:
             turn = step[_TURN_INPUT]
         else:
-            abandoned = True
+            dropped = True
             yield step
-    if abandoned:
-        yield {APPROVAL_ABANDONED: True}
+    if dropped:
+        yield {APPROVAL_DROPPED: True}
     async for chunk in graph.astream(turn, config=config, stream_mode="updates"):
         yield chunk
