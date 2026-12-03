@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Problem
 
@@ -28,12 +28,14 @@ No glossary change: a call to a tool that doesn't exist is not a Write action an
 
 ## Acceptance
 
-- [ ] The reported case: a scripted model (not `claude_code:`) calls `get_mail_placeholder_skip` with `{}`: no interrupt, the call is answered with the wording above (`status="error"`), and the model's next call sees that answer.
-- [ ] A batch of an unknown name plus a Write action: the unknown name is answered at once; the Approval covers only the Write action (its `tool_call_ids` and `actions` don't include the unknown name).
-- [ ] A batch of an unknown name plus a read: the read runs, the unknown name is answered, no Approval.
-- [ ] A bound tool that isn't classified read still needs Approval (fail closed unchanged).
-- [ ] The tools node never receives a call with an unknown name.
-- [ ] ADR-010 amended.
-- [ ] `uv run pytest -m "not live and not browser"` passes.
+- [x] The reported case: a scripted model (not `claude_code:`) calls `get_mail_placeholder_skip` with `{}`: no interrupt, the call is answered with the wording above (`status="error"`), and the model's next call sees that answer.
+- [x] A batch of an unknown name plus a Write action: the unknown name is answered at once; the Approval covers only the Write action (its `tool_call_ids` and `actions` don't include the unknown name).
+- [x] A batch of an unknown name plus a read: the read runs, the unknown name is answered, no Approval.
+- [x] A bound tool that isn't classified read still needs Approval (fail closed unchanged).
+- [x] The tools node never receives a call with an unknown name.
+- [x] ADR-010 amended.
+- [x] `uv run pytest -m "not live and not browser"` passes.
 
 ## Comments
+
+- 2026-12-03: Done on `fix/unknown-tool-name` (2d81d36, review fixes b05e9ee). `human_review_node` (`src/agent/graph.py`) answers calls whose name isn't bound with `build_no_such_tool_message` and writes them before anything else (it routes to itself), so no Approval ever covers them; `bound_tool_names` is required. Review found that answering them only after the owner's decision could fail open when the web server rebuilds the graph with more tools while an Approval waits; writing them first closes that and also keeps the no-such-tool answer when a Follow-up drops the Approval. ADR-010 amended 2026-12-03; `classification.py` docstring updated. Tests: `tests/test_unknown_tool_name.py` (reported case, with a Write action, with a read, fail closed unchanged, never reaches the tools node, rebuild while waiting, Follow-up drop, reject), `tests/test_write_action_classification.py` (renamed). `uv run pytest -m "not live and not browser"`: 857 passed; browser journeys: 4 passed.
