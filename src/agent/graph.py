@@ -127,8 +127,9 @@ def is_step_limit_answer(message: BaseMessage | None) -> bool:
 # hand-maintained list of names. Every tool is classified as read or Write action
 # when tools are loaded (agent/tools/classification.py), and the graph fails
 # closed: a tool call is read only if its bound tool is classified read. Anything
-# else (a Write action, an unclassified tool, an unknown tool name) needs approval
-# in human_review_node and is never auto-retried by retry_tool_call.
+# else (a Write action, an unclassified tool) needs approval in human_review_node
+# and is never auto-retried by retry_tool_call. A call to an unknown tool name is
+# answered "no such tool" in human_review_node: it cannot run, so it is not put to the owner.
 
 
 # ---------------------------------------------------------------------------
@@ -401,23 +402,38 @@ def build_check_failure_message(tool_call: dict, error: str) -> ToolMessage:
     )
 
 
+def build_no_such_tool_message(tool_call: dict) -> ToolMessage:
+    return ToolMessage(
+        content=(
+            f"No tool named '{tool_call['name']}' exists, so this call did not run. "
+            "Use only the tools you were given."
+        ),
+        tool_call_id=tool_call["id"],
+        name=tool_call["name"],
+        status="error",
+    )
+
+
 def human_review_node(
     state: AgentState,
     read_tool_names: frozenset[str],
     outbound_read_names: frozenset[str],
     checks: Mapping[str, Callable[[dict], str | None]] | None = None,
+    bound_tool_names: frozenset[str] | None = None,
 ) -> Command[Literal["tools", "agent"]]:
     """
     Human-in-the-loop gate between agent and tools.
 
     Inspects pending tool calls on the last AIMessage.
     - If none needs approval → proceeds to tools automatically (no interrupt).
-    - If any is a Write action (anything not read, including an unknown tool
-      name) → calls interrupt() to pause the graph.
+    - If any is a Write action (any bound tool not read) → calls interrupt()
+      to pause the graph.
     - An Outbound read (names in outbound_read_names) is a read until the
       conversation holds the owner's data; after that it pauses too (ADR-017).
     - A call whose pre-approval check (in `checks`, by tool name) refuses its
       arguments is answered with that error and never put to the owner.
+    - A call to a name not in `bound_tool_names` (one the model made up) is
+      answered "no such tool" and never put to the owner: it cannot run.
 
     The interrupt payload is displayed by the CLI (or any frontend).
     When the user responds, the graph resumes with their decision.
@@ -439,8 +455,12 @@ def human_review_node(
 
     # A call whose arguments can't be right is answered now: it never runs, so it needs no
     # Approval. The checks are pure, so re-running this on resume gives the same answers.
+    # A call to a tool that isn't bound can't run either, so it is answered the same way.
     check_failures = []
     for tc in calls_needing_approval:
+        if bound_tool_names is not None and tc["name"] not in bound_tool_names:
+            check_failures.append(build_no_such_tool_message(tc))
+            continue
         check = (checks or {}).get(tc["name"])
         error = check(tc["args"]) if check else None
         if error:
@@ -570,6 +590,7 @@ def build_graph(
     read_tool_names = frozenset(t.name for t in tools if is_read(t))
     outbound_read_names = frozenset(t.name for t in tools if is_outbound_read(t))
     checks = {t.name: check for t in tools if (check := pre_approval_check(t))}
+    bound_tool_names = frozenset(t.name for t in tools)
 
     # bind_tools serialises Pydantic schemas and docstrings into the JSON format
     # the model API expects, so the model knows what tools it can call and how.
@@ -728,7 +749,7 @@ def build_graph(
     graph.add_node("check_context_budget", make_check_context_budget(tools, today))
     graph.add_node("agent", agent_node)
     def human_review(state: AgentState) -> Command[Literal["tools", "agent"]]:
-        return human_review_node(state, read_tool_names, outbound_read_names, checks)
+        return human_review_node(state, read_tool_names, outbound_read_names, checks, bound_tool_names)
 
     graph.add_node("human_review", human_review)
     # No node-level retry: retrying here would re-run every tool call in the
