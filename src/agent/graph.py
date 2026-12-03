@@ -380,9 +380,9 @@ OWNER_REJECTED = (
 )
 
 
-def build_rejection_message(tool_call: dict, *, reason: str) -> ToolMessage:
+def build_rejection_message(tool_call: dict) -> ToolMessage:
     return ToolMessage(
-        content=f"Action '{tool_call['name']}' was rejected by the user. {reason}",
+        content=f"Action '{tool_call['name']}' was rejected by the user. {OWNER_REJECTED}",
         tool_call_id=tool_call["id"],
         name=tool_call["name"],
         status="error",
@@ -474,13 +474,8 @@ def human_review_node(
     if decision == "approve":
         return Command(goto="tools", update={"messages": check_failures}) if check_failures else Command(goto="tools")
 
-    if isinstance(decision, dict) and decision.get("kind") == "reject_writes":
-        reason = decision.get("reason") or OWNER_REJECTED
-    else:
-        reason = OWNER_REJECTED
-
     rejection_messages = [
-        build_rejection_message(tc, reason=reason)
+        build_rejection_message(tc)
         for tc in calls_needing_approval
     ]
     return Command(goto="tools", update={"messages": check_failures + rejection_messages})

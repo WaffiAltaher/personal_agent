@@ -91,7 +91,7 @@ A read that sends text the agent wrote to a service outside the owner's own acco
 _Avoid_: external call, egress
 
 **Approval**:
-The owner's single approve-or-reject answer covering every Write action the agent proposes at once, and every Outbound read proposed after the agent has read the owner's data; other reads proposed alongside them are not part of it. Asking a Follow-up instead of answering counts as a rejection.
+The owner's single approve-or-reject answer covering every Write action the agent proposes at once, and every Outbound read proposed after the agent has read the owner's data; other reads proposed alongside them are not part of it. Asking a Follow-up instead of answering counts as a rejection: nothing proposed with it runs, and the agent answers the Follow-up before doing anything else.
 _Avoid_: confirmation, consent
 
 **Agent folder**:

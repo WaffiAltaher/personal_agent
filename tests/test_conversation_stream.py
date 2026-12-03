@@ -6,7 +6,14 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
-from agent.conversation import APPROVAL_ABANDONED, ConversationDriverError, run_conversation, stream_conversation
+from agent.conversation import (
+    APPROVAL_DROPPED,
+    NOT_APPROVED_FOR_FOLLOW_UP,
+    NOT_RUN_FOR_FOLLOW_UP,
+    ConversationDriverError,
+    run_conversation,
+    stream_conversation,
+)
 from agent.graph import build_graph
 from agent.tools.classification import read_tool, write_action
 
@@ -68,8 +75,7 @@ async def test_a_turn_parked_at_an_approval_yields_the_interrupt(scripted_model)
 
 
 async def test_a_follow_up_rejects_the_pending_approval_as_in_run_conversation(scripted_model):
-    graph = build_graph(InMemorySaver(), TOOLS, scripted_model([ai("", ("w1", "send_mail")), ai("Ok, not sent."),
-                                                                ai("Hello.")]))
+    graph = build_graph(InMemorySaver(), TOOLS, scripted_model([ai("", ("w1", "send_mail")), ai("Hello.")]))
     await run_conversation(graph, CONFIG, tools=TOOLS, user_message="Mail Ann")
 
     await collect(graph, user_message="Never mind, say hello")
@@ -80,18 +86,35 @@ async def test_a_follow_up_rejects_the_pending_approval_as_in_run_conversation(s
     assert messages[-1].content == "Hello."
 
 
-async def test_a_follow_up_yields_the_abandonment_then_a_marker_then_its_own_turn(scripted_model):
-    graph = build_graph(InMemorySaver(), TOOLS, scripted_model([ai("", ("w1", "send_mail")), ai("Ok, not sent."),
+async def test_a_follow_up_yields_the_dropped_calls_then_a_marker_then_its_own_turn(scripted_model):
+    graph = build_graph(InMemorySaver(), TOOLS, scripted_model([ai("", ("r1", "read_notes"), ("w1", "send_mail")),
                                                                 ai("Hello.")]))
     await run_conversation(graph, CONFIG, tools=TOOLS, user_message="Mail Ann")
 
     chunks = await collect(graph, user_message="Never mind, say hello")
 
-    at = next(i for i, chunk in enumerate(chunks) if APPROVAL_ABANDONED in chunk)
+    at = next(i for i, chunk in enumerate(chunks) if APPROVAL_DROPPED in chunk)
+    assert [list(chunk) for chunk in chunks[:at]] == [["human_review"]]
     before, after = messages_of(chunks[:at]), messages_of(chunks[at + 1:])
-    assert [(m.type, m.content if m.type == "ai" else m.tool_call_id) for m in before] == [
-        ("tool", "w1"), ("ai", "Ok, not sent.")]
+    assert [(m.tool_call_id, m.content) for m in before] == [
+        ("r1", NOT_RUN_FOR_FOLLOW_UP), ("w1", NOT_APPROVED_FOR_FOLLOW_UP)]
     assert [m.content for m in after] == ["Hello."]
+
+
+async def test_a_dropped_approval_leaves_no_next_step_before_the_follow_ups_turn(scripted_model):
+    graph = build_graph(InMemorySaver(), TOOLS, scripted_model([ai("", ("r1", "read_notes"), ("w1", "send_mail")),
+                                                                ai("Hello.")]))
+    await run_conversation(graph, CONFIG, tools=TOOLS, user_message="Mail Ann")
+
+    async for chunk in stream_conversation(graph, CONFIG, tools=TOOLS, user_message="Never mind, say hello"):
+        if APPROVAL_DROPPED in chunk:
+            # The earlier turn has ended: nothing of it is left to run, and its Approval is gone.
+            state = await graph.aget_state(CONFIG)
+            assert state.next == ()
+            assert state.interrupts == ()
+            break
+    else:
+        pytest.fail("the Follow-up did not drop the Approval")
 
 
 async def test_a_resume_without_a_pending_approval_is_refused(scripted_model):

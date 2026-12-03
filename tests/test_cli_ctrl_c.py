@@ -9,6 +9,8 @@ from langchain_core.tools import tool
 
 import agent.cli as cli
 import agent.conversation as conversation
+import agent.graph as graph
+from agent.conversation import INTERRUPTED_BY_OWNER, NOT_APPROVED_FOR_FOLLOW_UP
 from agent.tools.classification import read_tool
 
 
@@ -123,3 +125,25 @@ async def test_ctrl_c_between_turns_ends_the_session_and_writes_the_run_log(cli_
     assert seen["prompts"] == []
     [run] = seen["logged"]
     assert run.final_output == "Hello."
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_during_the_turn_of_a_follow_up_that_dropped_an_approval_leaves_every_call_answered(
+        cli_run, capsys):
+    seen, start = cli_run
+    seen["tools"].append(slow_lookup)
+    mail = AIMessage(content="", tool_calls=[{"id": "w1", "name": "send_mail", "args": {"to": "ann"}}])
+
+    await start([mail, slow("s1")], "--fixtures", "Mail Ann.", lines=["Look it up first, please."])
+
+    out = capsys.readouterr().out
+    assert "Interrupted." in out
+    assert seen["ran"] == []
+    thread_id = out.split("Conversation ", 1)[1].split()[0]
+    async with graph.get_checkpointer(graph.checkpoint_db(True)) as checkpointer:
+        checkpoint = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
+    thread = checkpoint.checkpoint["channel_values"]["messages"]
+    results = {m.tool_call_id: m.content for m in thread if isinstance(m, ToolMessage)}
+    assert results == {"w1": NOT_APPROVED_FOR_FOLLOW_UP, "s1": INTERRUPTED_BY_OWNER}
+    calls = {c["id"] for m in thread if isinstance(m, AIMessage) for c in m.tool_calls}
+    assert calls == set(results)

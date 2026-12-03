@@ -14,7 +14,7 @@ mid-turn gets the current ``state`` and then exactly the events after it.
 Events (name: data):
 - ``state``: ``{status, transcript}`` (first on every stream; ``transcript`` as GET /conversations/{id});
   also sent mid-stream by a Stop that came before the turn's question reached the thread (while the
-  turn waited on its login refresh, or abandoned a pending Approval), so the tab drops that turn as a
+  turn waited on its login refresh, or dropped a pending Approval), so the tab drops that turn as a
   reload does
 - ``turn_started``: ``{question}``: a new turn with no steps and no answer (a Follow-up sent while an
   Approval waits: after ``approval_decided`` and the events that end the earlier turn)
@@ -42,7 +42,7 @@ from typing import Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from agent.conversation import APPROVAL_ABANDONED, close_interrupted_turn, stream_conversation
+from agent.conversation import APPROVAL_DROPPED, close_interrupted_turn, stream_conversation
 from agent.graph import build_graph
 from agent.tracing import get_callback_handler
 from agent.turn_rules import (
@@ -236,10 +236,10 @@ class Turns:
             if pending is None:
                 thread.publish("turn_started", {"question": question})
             else:
-                # As in the CLI, the Follow-up rejects the pending Approval (the driver abandons it,
+                # As in the CLI, the Follow-up rejects the pending Approval (the driver drops it,
                 # which ends the earlier turn); the Follow-up's own turn starts after that.
                 thread.publish("approval_decided", {"interrupt_id": pending["interrupt_id"], "decision": "reject"})
-            thread.task = asyncio.create_task(self._run(thread, question, abandoning=pending is not None))
+            thread.task = asyncio.create_task(self._run(thread, question))
 
     async def decide(self, thread_id: str, interrupt_id: str, decision: str) -> None:
         """Answer the thread's pending Approval ("approve" or "reject") and continue its turn.
@@ -267,7 +267,7 @@ class Turns:
         thread.task.cancel()
 
     async def _run(self, thread: ThreadState, question: str | None = None, *,
-                   resume_decision: str | None = None, abandoning: bool = False) -> None:
+                   resume_decision: str | None = None) -> None:
         outcome, message, error = Outcome.ANSWERED, None, None
         thread.streaming = True
         try:
@@ -276,14 +276,10 @@ class Turns:
             with trace_attributes("web-run"):
                 async for chunk in stream_conversation(graph, self._config(thread), tools=tools,
                                                        user_message=question, resume_decision=resume_decision):
-                    if APPROVAL_ABANDONED in chunk:
-                        abandoning = False
+                    if APPROVAL_DROPPED in chunk:
                         thread.publish("turn_started", {"question": question})
                         continue
-                    if abandoning:
-                        # An Approval met while abandoning is rejected in turn: no card for it.
-                        chunk = {node: update for node, update in chunk.items() if node != "__interrupt__"}
-                    elif "__interrupt__" in chunk:
+                    if "__interrupt__" in chunk:
                         outcome = Outcome.APPROVAL
                     self._publish_chunk(thread, chunk)
         except KNOWN_FAILURES as exc:
