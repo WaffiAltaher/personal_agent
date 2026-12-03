@@ -69,11 +69,13 @@ async def test_unclassified_tool_pauses_for_approval_and_is_not_retried(start_ru
 
 
 @pytest.mark.asyncio
-async def test_tool_name_that_is_not_bound_pauses_for_approval(start_run):
+async def test_tool_name_that_is_not_bound_is_answered_without_approval(start_run):
     _, _, result = await start_run(LOCAL_TOOLS, [{"id": "c1", "name": "ms365_send-mail", "args": {}}])
 
-    assert "__interrupt__" in result
-    assert "ms365_send-mail" in result["__interrupt__"][0].value["actions"]
+    assert "__interrupt__" not in result
+    msg = tool_messages(result)["c1"]
+    assert msg.status == "error"
+    assert msg.content.startswith("No tool named 'ms365_send-mail' exists")
 
 
 def stand_in(real_tool):
