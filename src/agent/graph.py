@@ -199,7 +199,7 @@ async def retry_tool_call(request, execute):
             raise
         except Exception as exc:
             transient = policy.retry_on(exc)
-            is_write = not is_read(request.tool)  # fails closed: unknown tool → write
+            is_write = not is_read(request.tool)  # fails closed: unclassified tool → write
             if transient and not is_write and attempt < policy.max_attempts:
                 await asyncio.sleep(interval + (random.uniform(0, 1) if policy.jitter else 0))
                 interval = min(interval * policy.backoff_factor, policy.max_interval)
@@ -418,9 +418,9 @@ def human_review_node(
     state: AgentState,
     read_tool_names: frozenset[str],
     outbound_read_names: frozenset[str],
-    checks: Mapping[str, Callable[[dict], str | None]] | None = None,
-    bound_tool_names: frozenset[str] | None = None,
-) -> Command[Literal["tools", "agent"]]:
+    checks: Mapping[str, Callable[[dict], str | None]] | None,
+    bound_tool_names: frozenset[str],
+) -> Command[Literal["tools", "agent", "human_review"]]:
     """
     Human-in-the-loop gate between agent and tools.
 
@@ -433,7 +433,9 @@ def human_review_node(
     - A call whose pre-approval check (in `checks`, by tool name) refuses its
       arguments is answered with that error and never put to the owner.
     - A call to a name not in `bound_tool_names` (one the model made up) is
-      answered "no such tool" and never put to the owner: it cannot run.
+      answered "no such tool" and never put to the owner: it cannot run. The
+      answers are written before anything else (the node routes to itself), so
+      a graph rebuilt with more tools while an Approval waits can't run them.
 
     The interrupt payload is displayed by the CLI (or any frontend).
     When the user responds, the graph resumes with their decision.
@@ -448,6 +450,20 @@ def human_review_node(
     route to dynamically. This avoids a conditional edge whose logic would
     duplicate what is already in this node.
     """
+    # A call to a tool that isn't bound can't run, so it is answered "no such tool" and written to
+    # the thread at once, before any Approval: the web server rebuilds the graph with more tools
+    # when a login adds them, and a call answered only after the owner's decision could be bound by
+    # then and run on an approve that never showed it. The node then runs again on the answered batch.
+    last_ai = latest_ai_tool_batch(state["messages"])
+    answered = answered_tool_call_ids(state["messages"])
+    no_such_tool = [
+        build_no_such_tool_message(tc)
+        for tc in (last_ai.tool_calls if last_ai is not None else [])
+        if tc["id"] not in answered and tc["name"] not in bound_tool_names
+    ]
+    if no_such_tool:
+        return Command(goto="human_review", update={"messages": no_such_tool})
+
     # Identify which pending calls need approval
     calls_needing_approval = pending_approval_tool_calls(
         state["messages"], read_tool_names, outbound_read_names
@@ -455,12 +471,8 @@ def human_review_node(
 
     # A call whose arguments can't be right is answered now: it never runs, so it needs no
     # Approval. The checks are pure, so re-running this on resume gives the same answers.
-    # A call to a tool that isn't bound can't run either, so it is answered the same way.
     check_failures = []
     for tc in calls_needing_approval:
-        if bound_tool_names is not None and tc["name"] not in bound_tool_names:
-            check_failures.append(build_no_such_tool_message(tc))
-            continue
         check = (checks or {}).get(tc["name"])
         error = check(tc["args"]) if check else None
         if error:
@@ -748,7 +760,7 @@ def build_graph(
 
     graph.add_node("check_context_budget", make_check_context_budget(tools, today))
     graph.add_node("agent", agent_node)
-    def human_review(state: AgentState) -> Command[Literal["tools", "agent"]]:
+    def human_review(state: AgentState) -> Command[Literal["tools", "agent", "human_review"]]:
         return human_review_node(state, read_tool_names, outbound_read_names, checks, bound_tool_names)
 
     graph.add_node("human_review", human_review)

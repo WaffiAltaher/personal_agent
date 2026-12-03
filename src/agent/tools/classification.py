@@ -4,9 +4,10 @@ Write-action classification, failing closed.
 
 Every tool bound to the graph is classified as read or Write action when tools
 are loaded. The class is stored in the tool's metadata. The graph treats a tool
-as read only if it carries the read class; anything else (classified as write,
-unclassified, or a tool name that isn't bound at all) is a Write action: it
-pauses for approval and is never retried automatically.
+as read only if it carries the read class; any other bound tool (classified as
+write, or unclassified) is a Write action: it pauses for approval and is never
+retried automatically. A call to a tool name that isn't bound at all is answered
+"no such tool" and never runs (ADR-010, amended 2026-12-03).
 
 A read that sends text the agent wrote to a service outside the owner's own accounts
 (a web search) is an Outbound read (ADR-017). It is still a read (it changes nothing and

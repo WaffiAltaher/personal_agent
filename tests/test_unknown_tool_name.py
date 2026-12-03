@@ -10,6 +10,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from agent.conversation import run_conversation
 from agent.graph import build_graph
 from agent.tools.classification import read_tool, write_action
 
@@ -137,3 +138,76 @@ async def test_a_bound_tool_that_is_not_classified_still_needs_approval(scripted
     result = await graph.ainvoke({"messages": [HumanMessage("archive")]}, {"configurable": {"thread_id": "t5"}})
 
     assert result["__interrupt__"][0].value["tool_call_ids"] == ["a1"]
+
+
+MS365_NO_SUCH_TOOL = (
+    "No tool named 'ms365_send-mail' exists, so this call did not run. Use only the tools you were given."
+)
+ms365_mail_sent = []
+
+
+@write_action
+@tool("ms365_send-mail")
+async def ms365_send_mail() -> str:
+    """Sends mail through MS365 (bound only after an MS365 login)."""
+    ms365_mail_sent.append(True)
+    return "sent through ms365"
+
+
+def _parked_at_approval(scripted_model, checkpointer, responses):
+    """A graph without the MS365 tools whose model proposes [ms365_send-mail, send_mail], then `responses`."""
+    batch = AIMessage(content="", tool_calls=[
+        {"id": "u1", "name": "ms365_send-mail", "args": {}},
+        {"id": "w1", "name": "send_mail", "args": {}},
+    ])
+    return build_graph(checkpointer=checkpointer, tools=[list_mail, send_mail],
+                       model=scripted_model([batch, *responses]))
+
+
+def _answers(messages):
+    return [(m.tool_call_id, m.content) for m in messages if isinstance(m, ToolMessage)]
+
+
+@pytest.mark.asyncio
+async def test_approving_after_a_login_bound_the_made_up_name_does_not_run_it(scripted_model):
+    """The web server rebuilds the graph when a login adds tools, and a waiting Approval resumes on it.
+    A call that was not on the Approval must not run on approve, even if its name is bound now."""
+    ms365_mail_sent.clear()
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "t6"}}
+    first = await _parked_at_approval(scripted_model, checkpointer, []).ainvoke(
+        {"messages": [HumanMessage("go")]}, config)
+    assert first["__interrupt__"][0].value["tool_call_ids"] == ["w1"]
+
+    rebuilt = build_graph(checkpointer=checkpointer, tools=[list_mail, send_mail, ms365_send_mail],
+                          model=scripted_model([AIMessage(content="done")]))
+    result = await rebuilt.ainvoke(Command(resume="approve"), config)
+
+    assert ms365_mail_sent == []
+    assert sorted(_answers(result["messages"])) == [("u1", MS365_NO_SUCH_TOOL), ("w1", "sent")]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_leaves_the_made_up_call_its_no_such_tool_answer(scripted_model):
+    graph = _parked_at_approval(scripted_model, InMemorySaver(), [AIMessage(content="Hello.")])
+    config = {"configurable": {"thread_id": "t7"}}
+    await run_conversation(graph, config, tools=[list_mail, send_mail], user_message="Mail Ann")
+
+    result = await run_conversation(graph, config, tools=[list_mail, send_mail], user_message="Never mind")
+
+    answers = _answers(result["messages"])
+    assert [tool_call_id for tool_call_id, _ in answers] == ["u1", "w1"]
+    assert dict(answers)["u1"] == MS365_NO_SUCH_TOOL
+
+
+@pytest.mark.asyncio
+async def test_rejecting_answers_each_call_once(scripted_model):
+    graph = _parked_at_approval(scripted_model, InMemorySaver(), [AIMessage(content="ok")])
+    config = {"configurable": {"thread_id": "t8"}}
+    await graph.ainvoke({"messages": [HumanMessage("go")]}, config)
+
+    result = await graph.ainvoke(Command(resume="reject"), config)
+
+    answers = _answers(result["messages"])
+    assert sorted(tool_call_id for tool_call_id, _ in answers) == ["u1", "w1"]
+    assert dict(answers)["u1"] == MS365_NO_SUCH_TOOL
